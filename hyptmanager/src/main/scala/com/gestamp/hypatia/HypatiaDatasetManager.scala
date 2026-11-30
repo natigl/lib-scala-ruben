@@ -178,7 +178,7 @@ object HypatiaDatasetManager {
             logger.error(s"Error Writing Data Lake on path: $path. Error: ${exception}")
             if (causedByTaggedColumn(exception))
               throw new RuntimeException(
-                "Columna con tag no puede ser modificada sin solicitar el borrado de la tabla previamente", exception)
+                "A column with a tag cannot be modified without first requesting that the table be dropped", exception)
             throw exception
           }
         }
