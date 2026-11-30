@@ -176,6 +176,9 @@ object HypatiaDatasetManager {
           }
           case Left(exception) => {
             logger.error(s"Error Writing Data Lake on path: $path. Error: ${exception}")
+            if (causedByTaggedColumn(exception))
+              throw new RuntimeException(
+                "Columna con tag no puede ser modificada sin solicitar el borrado de la tabla previamente", exception)
             throw exception
           }
         }
@@ -185,6 +188,19 @@ object HypatiaDatasetManager {
         throw exception
       }
     }
+  }
+
+  /**
+   * true si el fallo de escritura es el rechazo de Unity Catalog a eliminar/renombrar una columna que tiene un
+   * governed tag (ErrorClass INVALID_PARAMETER_VALUE.CANNOT_DROP_TAGGED_COLUMN). Recorre toda la cadena de causas.
+   */
+  private def causedByTaggedColumn(t: Throwable): Boolean = {
+    var e = t
+    while (e != null) {
+      if (Option(e.getMessage).exists(_.contains("CANNOT_DROP_TAGGED_COLUMN"))) return true
+      e = e.getCause
+    }
+    false
   }
 
   /**
