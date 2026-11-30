@@ -213,7 +213,8 @@ object HypatiaDatasetManager {
    *   If the desired state cannot be computed, it falls back to the additive propagation (nothing is removed).
    * - Append: additive propagation, as before (only tags whose key the column does not have yet are added).
    *
-   * If tag propagation fails, logs a warning but doesn't fail the operation.
+   * If applying a tag (SET TAGS) fails, the table is dropped and the write fails, so a Gold table is never left
+   * with missing governed tags (same policy as hypatia-semantic). Other propagation errors only log a warning.
    *
    * @param databaseName The database name in format "catalog.schema"
    * @param tableName    The table name
@@ -223,7 +224,7 @@ object HypatiaDatasetManager {
    */
   private def propagateTagsToTable(databaseName: String, tableName: String, saveMode: SaveMode,
                                    tableIsNew: Boolean): Unit = {
-    Try {
+    val results: Seq[(String, Boolean, String)] = Try {
       // Parse catalog and schema from databaseName (format: "catalog.schema")
       val parts = databaseName.split("\\.")
       if (parts.length >= 2) {
@@ -248,24 +249,38 @@ object HypatiaDatasetManager {
 
           Try(tagService.syncTagsToDesiredState(catalog, schema, tableName, silverLayer, daysBack = 30,
             excluded = excluded, dryRun = false)) match {
-            case Success(results) => logTagResults(results)
+            case Success(r) => logTagResults(r); r
             case Failure(e) =>
               logger.warn(s"Could not compute the desired tag state of $catalog.$schema.$tableName: ${e.getMessage}. " +
                 s"Falling back to additive tag propagation, obsolete tags are kept", e)
-              if (!excluded) propagateTagsAdditive(tagService, catalog, schema, tableName, silverLayer)
+              if (!excluded) propagateTagsAdditive(tagService, catalog, schema, tableName, silverLayer) else Seq.empty
           }
         } else if (excluded) {
           logger.info(s"Table $catalog.$schema.$tableName is in tag exclusion list, skipping tag propagation")
+          Seq.empty
         } else {
           propagateTagsAdditive(tagService, catalog, schema, tableName, silverLayer)
         }
       } else {
         logger.warn(s"Could not parse catalog and schema from databaseName: $databaseName. Expected format: catalog.schema")
+        Seq.empty
       }
     } match {
-      case Success(_) => // Tag propagation succeeded or had no tags to propagate
+      case Success(r) => r
       case Failure(exception) =>
         logger.warn(s"Tag propagation failed for table $databaseName.$tableName: ${exception.getMessage}. Table was written successfully but its tags may not be up to date.", exception)
+        Seq.empty
+    }
+
+    // Toda escritura que intente modificar tags: si falla aplicar un tag (SET TAGS), se borra la tabla y el job
+    // falla, para no dejar nunca una tabla Gold sin sus governed tags (misma política que hypatia-semantic).
+    val failedSetTags = results.filter { case (sql, ok, _) => !ok && sql.contains("SET TAGS") && !sql.contains("UNSET TAGS") }
+    if (failedSetTags.nonEmpty) {
+      val fullName = s"$databaseName.$tableName"
+      logger.error(s"Tag assignment failed for $fullName. Dropping table to avoid leaving it untagged.")
+      Try(SparkConfiguration.spark.sql(s"DROP TABLE IF EXISTS $fullName"))
+      throw new RuntimeException(
+        s"Table $fullName not created: tag assignment failed - ${failedSetTags.map(_._3).mkString("; ")}")
     }
   }
 
@@ -273,7 +288,7 @@ object HypatiaDatasetManager {
    * Additive tag propagation: adds the silver tags whose key the gold column does not have yet. Nothing is removed.
    */
   private def propagateTagsAdditive(tagService: TagPropagationService, catalog: String, schema: String,
-                                    tableName: String, silverLayer: String): Unit = {
+                                    tableName: String, silverLayer: String): Seq[(String, Boolean, String)] = {
     logger.info(s"Starting tag propagation for table $catalog.$schema.$tableName from silver layer")
 
     val propagationPlan = tagService.getTagPropagationPlan(
@@ -286,9 +301,12 @@ object HypatiaDatasetManager {
 
     if (propagationPlan.nonEmpty) {
       logger.info(s"Found ${propagationPlan.size} columns with tags to propagate")
-      logTagResults(tagService.executeTagPropagation(propagationPlan, dryRun = false))
+      val results = tagService.executeTagPropagation(propagationPlan, dryRun = false)
+      logTagResults(results)
+      results
     } else {
       logger.info(s"No tags found to propagate for table $catalog.$schema.$tableName")
+      Seq.empty
     }
   }
 
